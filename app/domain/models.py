@@ -28,6 +28,7 @@ TERMINAL_STATUSES: frozenset[RunStatus] = frozenset(
 
 class EventType(StrEnum):
     RUN_QUEUED = "run.queued"
+    RUN_FORKED = "run.forked"
     RUN_STARTED = "run.started"
     STEP_STARTED = "step.started"
     STEP_DELTA = "step.delta"
@@ -56,6 +57,10 @@ class DomainError(Exception):
 
 class RunNotFoundError(DomainError):
     """Raised when a run ID does not exist."""
+
+
+class CheckpointNotFoundError(DomainError):
+    """Raised when attempting to fork a run with no matching checkpoint."""
 
 
 class IdempotencyConflictError(DomainError):
@@ -94,6 +99,8 @@ class RunRecord(BaseModel):
     worker_id: str | None = None
     lease_expires_at: datetime | None = None
     cancel_requested: bool = False
+    parent_run_id: str | None = None
+    forked_from_step: int | None = None
     metadata: dict[str, Any] = Field(default_factory=dict)
     result: dict[str, Any] | None = None
     error_message: str | None = None
@@ -104,6 +111,21 @@ class RunRecord(BaseModel):
 class RunCreateResponse(BaseModel):
     run: RunRecord
     deduplicated: bool = False
+    partition_key: str
+
+
+class RunForkRequest(BaseModel):
+    from_step: int | None = Field(default=None, ge=1)
+    prompt: str | None = Field(default=None, min_length=1, max_length=32_000)
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    max_retries: int | None = Field(default=None, ge=0, le=10)
+    metadata_override: dict[str, Any] = Field(default_factory=dict)
+
+
+class RunForkResponse(BaseModel):
+    run: RunRecord
+    parent_run_id: str
+    forked_from_step: int
     partition_key: str
 
 

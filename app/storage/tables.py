@@ -41,6 +41,8 @@ class RunRow(Base):
     worker_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False)
+    parent_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True, index=True)
+    forked_from_step: Mapped[int | None] = mapped_column(Integer, nullable=True)
     metadata_json: Mapped[str] = mapped_column(Text, default="{}")
     result_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)

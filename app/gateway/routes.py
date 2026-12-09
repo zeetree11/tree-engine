@@ -6,11 +6,15 @@ from fastapi import APIRouter, Header, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse, PlainTextResponse, StreamingResponse
 
 from app.domain.models import (
+    CheckpointNotFoundError,
+    CheckpointRecord,
     DeadLetterRecord,
     IdempotencyConflictError,
     RunCreateRequest,
     RunCreateResponse,
     RunEventRecord,
+    RunForkRequest,
+    RunForkResponse,
     RunNotFoundError,
     RunRecord,
     TaskEnvelope,
@@ -143,6 +147,52 @@ async def get_run_history(
     if run is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run '{run_id}' not found")
     return await container.repo.list_events_after(run_id, after_seq=after_seq)
+
+
+@router.get("/v1/runs/{run_id}/checkpoints", response_model=list[CheckpointRecord])
+async def get_run_checkpoints(run_id: str, request: Request) -> list[CheckpointRecord]:
+    container = request.app.state.container
+    run = await container.repo.get_run(run_id)
+    if run is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run '{run_id}' not found")
+    return await container.repo.list_checkpoints(run_id)
+
+
+@router.post("/v1/runs/{run_id}/fork", response_model=RunForkResponse, status_code=status.HTTP_202_ACCEPTED)
+async def fork_run(
+    run_id: str,
+    request: Request,
+    body: RunForkRequest | None = None,
+) -> RunForkResponse:
+    container = request.app.state.container
+    req = body or RunForkRequest()
+
+    try:
+        new_run, forked_event, forked_step = await container.repo.fork_run(run_id, req)
+    except RunNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=f"Run '{run_id}' not found") from exc
+    except CheckpointNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+    container.metrics.inc("tree_engine_runs_forked_total", tenant=new_run.tenant_id)
+    await container.bus.publish_event(forked_event)
+
+    envelope = TaskEnvelope(
+        run_id=new_run.id,
+        tenant_id=new_run.tenant_id,
+        session_id=new_run.session_id,
+        enqueued_at=utcnow(),
+        reason=f"fork:{run_id}@step{forked_step}",
+        trace_id=getattr(request.state, "trace_id", None),
+    )
+    await container.broker.publish_run(envelope)
+
+    return RunForkResponse(
+        run=new_run,
+        parent_run_id=run_id,
+        forked_from_step=forked_step,
+        partition_key=envelope.partition_key,
+    )
 
 
 @router.get("/v1/runs/{run_id}/events")

@@ -6,18 +6,20 @@ import uuid
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
-from sqlalchemy import and_, event, func, or_, select, update
+from sqlalchemy import and_, event, func, inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker, create_async_engine
 
 from app.domain.models import (
     TERMINAL_STATUSES,
+    CheckpointNotFoundError,
     CheckpointRecord,
     DeadLetterRecord,
     EventType,
     IdempotencyConflictError,
     RunCreateRequest,
     RunEventRecord,
+    RunForkRequest,
     RunNotFoundError,
     RunRecord,
     RunStatus,
@@ -68,6 +70,8 @@ def _to_run_record(row: RunRow) -> RunRecord:
         worker_id=row.worker_id,
         lease_expires_at=_as_utc(row.lease_expires_at),
         cancel_requested=bool(row.cancel_requested),
+        parent_run_id=row.parent_run_id,
+        forked_from_step=row.forked_from_step,
         metadata=json.loads(row.metadata_json or "{}"),
         result=json.loads(row.result_json) if row.result_json is not None else None,
         error_message=row.error_message,
@@ -137,6 +141,15 @@ class AsyncRunRepository:
     async def init_schema(self) -> None:
         async with self.engine.begin() as conn:
             await conn.run_sync(Base.metadata.create_all)
+
+            def _migrate_runs_lineage(sync_conn: Any) -> None:
+                cols = {col["name"] for col in inspect(sync_conn).get_columns("runs")}
+                if "parent_run_id" not in cols:
+                    sync_conn.execute(text("ALTER TABLE runs ADD COLUMN parent_run_id VARCHAR(36)"))
+                if "forked_from_step" not in cols:
+                    sync_conn.execute(text("ALTER TABLE runs ADD COLUMN forked_from_step INTEGER"))
+
+            await conn.run_sync(_migrate_runs_lineage)
 
     async def close(self) -> None:
         await self.engine.dispose()
@@ -430,6 +443,116 @@ class AsyncRunRepository:
                 .limit(1)
             )
             return _to_checkpoint_record(row) if row is not None else None
+
+    async def list_checkpoints(self, run_id: str) -> list[CheckpointRecord]:
+        async with self.session_factory() as session:
+            rows = list(
+                (
+                    await session.scalars(
+                        select(RunCheckpointRow)
+                        .where(RunCheckpointRow.run_id == run_id)
+                        .order_by(RunCheckpointRow.step_index.asc())
+                    )
+                ).all()
+            )
+            return [_to_checkpoint_record(r) for r in rows]
+
+    async def fork_run(
+        self,
+        parent_run_id: str,
+        req: RunForkRequest,
+    ) -> tuple[RunRecord, RunEventRecord, int]:
+        """Deterministically fork a new run from a historical Checkpoint (Time-Travel).
+
+        The parent run's rows, events, and checkpoints remain completely immutable.
+        Returns `(new_run, forked_event, forked_from_step)`.
+        """
+        now = utcnow()
+        async with self.session_factory() as session:
+            async with session.begin():
+                parent = await session.get(RunRow, parent_run_id)
+                if parent is None:
+                    raise RunNotFoundError(parent_run_id)
+
+                if req.from_step is not None:
+                    cp_row = await session.scalar(
+                        select(RunCheckpointRow).where(
+                            and_(
+                                RunCheckpointRow.run_id == parent_run_id,
+                                RunCheckpointRow.step_index == req.from_step,
+                            )
+                        )
+                    )
+                else:
+                    cp_row = await session.scalar(
+                        select(RunCheckpointRow)
+                        .where(RunCheckpointRow.run_id == parent_run_id)
+                        .order_by(RunCheckpointRow.step_index.desc())
+                        .limit(1)
+                    )
+
+                if cp_row is None:
+                    step_hint = f"step {req.from_step}" if req.from_step is not None else "latest step"
+                    raise CheckpointNotFoundError(f"Run '{parent_run_id}' has no checkpoint at {step_hint}")
+
+                parent_meta = json.loads(parent.metadata_json or "{}")
+                merged_meta = {**parent_meta, **req.metadata_override}
+                new_prompt = req.prompt if req.prompt is not None else parent.prompt
+                new_session_id = req.session_id if req.session_id is not None else parent.session_id
+                new_max_retries = parent.max_retries if req.max_retries is None else req.max_retries
+
+                # Deep-copy checkpoint state; if ReAct messages exist and prompt was overridden, steer the branch
+                copied_state: dict[str, Any] = json.loads(cp_row.state_json or "{}")
+                if req.prompt is not None and isinstance(copied_state.get("messages"), list):
+                    copied_state["messages"] = [
+                        *copied_state["messages"],
+                        {"role": "user", "content": req.prompt},
+                    ]
+                    copied_state.pop("recent_fingerprints", None)
+
+                new_run_id = uuid.uuid4().hex
+                new_run = RunRow(
+                    id=new_run_id,
+                    tenant_id=parent.tenant_id,
+                    session_id=new_session_id,
+                    prompt=new_prompt,
+                    status=RunStatus.QUEUED.value,
+                    attempt_epoch=0,
+                    retry_count=0,
+                    max_retries=new_max_retries,
+                    cancel_requested=False,
+                    parent_run_id=parent.id,
+                    forked_from_step=cp_row.step_index,
+                    metadata_json=json.dumps(merged_meta, ensure_ascii=False),
+                    created_at=now,
+                    updated_at=now,
+                )
+                session.add(new_run)
+                await session.flush()
+
+                session.add(
+                    RunCheckpointRow(
+                        run_id=new_run_id,
+                        step_index=cp_row.step_index,
+                        attempt_epoch=0,
+                        state_json=json.dumps(copied_state, ensure_ascii=False),
+                        created_at=now,
+                    )
+                )
+
+                event = await self._insert_event_in_tx(
+                    session,
+                    run_id=new_run_id,
+                    epoch=0,
+                    event_type=EventType.RUN_FORKED.value,
+                    payload={
+                        "parent_run_id": parent.id,
+                        "forked_from_step": cp_row.step_index,
+                        "prompt_overridden": req.prompt is not None,
+                        "metadata_override_keys": sorted(req.metadata_override.keys()),
+                    },
+                )
+                return _to_run_record(new_run), event, cp_row.step_index
 
     async def complete_run(
         self,

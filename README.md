@@ -135,6 +135,8 @@ python scripts/benchmark.py
 | `GET /v1/runs/{run_id}` | 查询任务状态、当前 `attempt_epoch`、重试次数与结果 |
 | `GET /v1/runs/{run_id}/events` | SSE 实时事件流（支持 `Last-Event-ID` 请求头或 `?after_seq=` 断线续传） |
 | `GET /v1/runs/{run_id}/history` | 拉取持久化事件日志 |
+| `GET /v1/runs/{run_id}/checkpoints` | 查看任务所有已落盘的步骤级 Checkpoint 快照 |
+| `POST /v1/runs/{run_id}/fork` | **Time-Travel 分叉重跑**：从指定历史 Checkpoint 分叉新任务（原历史不可变，跳过已完成步骤） |
 | `POST /v1/runs/{run_id}/cancel` | 跨节点实时取消任务 |
 | `GET /v1/dlq` | 查看死信队列任务列表 |
 | `POST /v1/dlq/{run_id}/replay` | 一键重放死信任务回主队列 |

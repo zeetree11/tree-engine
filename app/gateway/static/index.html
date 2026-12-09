@@ -283,6 +283,7 @@
         <span>run_id: <b id="m-run">-</b></span>
         <span>status: <span id="m-status" class="badge st-queued">-</span></span>
         <span>epoch: <b id="m-epoch">0</b></span>
+        <span>fork: <b id="m-fork">-</b></span>
         <span>Last-Event-ID: <b id="m-cursor">0</b></span>
         <span>SSE: <b id="m-sse">idle</b></span>
       </div>
@@ -354,6 +355,9 @@
       badge.textContent = run.status;
       badge.className = "badge st-" + run.status;
       document.getElementById("m-epoch").textContent = String(run.attempt_epoch);
+      document.getElementById("m-fork").textContent = run.parent_run_id
+        ? `${run.parent_run_id.slice(0, 8)}@step${run.forked_from_step}`
+        : "-";
       const terminal = ["completed", "failed", "cancelled", "dead_letter"].includes(run.status);
       document.getElementById("btn-cancel").disabled = terminal;
     }
@@ -402,9 +406,13 @@
       div.className = cls;
 
       const resumedTag = resumed ? `<span class="ev-resumed">[RESUMED]</span>` : "";
+      const forkBtn =
+        ev.event_type === "checkpoint.saved" && ev.payload && typeof ev.payload.step_index === "number"
+          ? `<button type="button" style="padding:2px 8px;margin-left:8px;border-color:var(--purple);color:var(--purple);" onclick="forkFromStep(${ev.payload.step_index})">⑂ 从 Step ${ev.payload.step_index} 分叉重跑</button>`
+          : "";
       div.innerHTML = `
         <div class="ev-top">
-          <span><span class="ev-type">#${ev.seq} ${ev.event_type}</span>${resumedTag}</span>
+          <span><span class="ev-type">#${ev.seq} ${ev.event_type}</span>${resumedTag}${forkBtn}</span>
           <span>epoch=${ev.attempt_epoch}</span>
         </div>
         <div class="ev-body">${escapeHtml(JSON.stringify(ev.payload))}</div>
@@ -503,6 +511,37 @@
       await refreshSidebar();
     }
 
+    async function forkFromStep(stepIndex) {
+      if (!activeRunId) return;
+      const customPrompt = window.prompt(
+        `从 Step ${stepIndex} 创建 Time-Travel 分叉任务（留空沿用原 Prompt；若原任务含 always_fail 将自动清除）：`,
+        ""
+      );
+      if (customPrompt === null) return;
+      const body = {
+        from_step: stepIndex,
+        metadata_override: { always_fail: false, fail_until_attempt: 0 },
+      };
+      if (customPrompt.trim()) body.prompt = customPrompt.trim();
+
+      const resp = await fetch(`/v1/runs/${activeRunId}/fork`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showNotice(`Fork 失败 (HTTP ${resp.status}): ${data.detail || JSON.stringify(data)}`, "var(--red)");
+        return;
+      }
+      showNotice(
+        `Time-Travel Fork 成功 -> 新 run=${data.run.id.slice(0, 12)} (from ${data.parent_run_id.slice(0, 8)}@step${data.forked_from_step})`,
+        "var(--purple)"
+      );
+      await refreshSidebar();
+      selectRun(data.run.id, true);
+    }
+
     async function replayDlq(runId, ev) {
       ev.stopPropagation();
       const resp = await fetch(`/v1/dlq/${runId}/replay`, { method: "POST" });
@@ -546,7 +585,7 @@
                 <span class="badge st-${r.status}">${r.status}</span>
               </div>
               <div class="list-sub">${escapeHtml(r.prompt)}</div>
-              <div class="list-sub">epoch=${r.attempt_epoch} · retry=${r.retry_count}/${r.max_retries} · ${escapeHtml(r.tenant_id)}:${escapeHtml(r.session_id)}</div>
+              <div class="list-sub">epoch=${r.attempt_epoch} · retry=${r.retry_count}/${r.max_retries}${r.parent_run_id ? ` · ⑂${r.parent_run_id.slice(0, 6)}@s${r.forked_from_step}` : ""} · ${escapeHtml(r.tenant_id)}:${escapeHtml(r.session_id)}</div>
             </div>
           `).join("");
         }

@@ -52,6 +52,7 @@ class MetricsRegistry:
         self._histograms: dict[str, dict[tuple[tuple[str, str], ...], _HistogramData]] = defaultdict(dict)
         self._help: dict[str, tuple[str, str]] = {
             "tree_engine_runs_submitted_total": ("counter", "Total runs submitted to the Gateway"),
+            "tree_engine_runs_forked_total": ("counter", "Total runs forked via Checkpoint Time-Travel"),
             "tree_engine_runs_terminal_total": ("counter", "Total runs reaching a terminal status"),
             "tree_engine_retries_total": ("counter", "Total retry attempts scheduled"),
             "tree_engine_dlq_replays_total": ("counter", "Total DLQ runs replayed"),
