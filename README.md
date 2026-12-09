@@ -1,60 +1,161 @@
 # Tree-Engine
 
 [![CI](https://github.com/zeetree11/tree-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeetree11/tree-engine/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)
+![FastAPI](https://img.shields.io/badge/FastAPI-Async-009688?logo=fastapi&logoColor=white)
+![Kafka](https://img.shields.io/badge/Kafka-KRaft-231F20?logo=apachekafka&logoColor=white)
+![Redis](https://img.shields.io/badge/Redis-Pub%2FSub%20%2B%20Lua-DC382D?logo=redis&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
 
-面向多租户、长耗时、多步骤 Agent 任务的 **Python 分布式异步执行引擎**（FastAPI + Kafka + Redis + PostgreSQL）。
+> 面向多租户、长耗时、多步骤 Agent 任务的 **Python 分布式异步执行引擎（Distributed Async Agent Execution Runtime）**。
 
-详细架构图、数据表设计与分布式不变量说明见 [docs/architecture.md](docs/architecture.md)。
+---
 
-## 核心特性
+## 为什么做 Tree-Engine？
 
-- **网关与执行器解耦**：无状态 FastAPI Gateway 毫秒级接单，独立 `asyncio` Worker 池水平扩展消费。
-- **Kafka Topic / 分区 / 消费者组**：按 `tenant_id:session_id` 一致性哈希分区保序、手动提交 Offset（At-Least-Once）、独立 DLQ Topic。
-- **入站幂等防重**：`Idempotency-Key` + 请求体 SHA-256 指纹（同参数复用 `run_id`，异参数返回 `409 Conflict`）。
-- **Fencing Token（`attempt_epoch`）防脑裂**：每次抢单递增 `attempt_epoch`，续租、写事件、写 Checkpoint、完成全链路 SQL CAS 校验，僵尸 Worker 自动失权。
-- **Checkpoint 断点续跑 + 租约宕机接管**：步骤级快照落盘，Worker 崩溃后新节点直接从 `step_index + 1` 续跑。
-- **零漏事件 SSE 断线续传**：先订阅 Redis Pub/Sub 缓冲 → 再按 `Last-Event-ID` 补拉 DB → 按 `seq` 精确去重无缝切实时流。
-- **跨节点实时 Cancel + 死信队列（DLQ）重放**：Redis Pub/Sub 毫秒级广播中断；超限任务入 DLQ 并支持一键重放。
-- **双模式运行**：
-  - `TREE_ENGINE_MODE=local`：零 Docker 本地运行（SQLite `aiosqlite` + 内存多分区 Broker + 内存 Pub/Sub）。
-  - `TREE_ENGINE_MODE=prod`：生产分布式运行（PostgreSQL `asyncpg` + Kafka `aiokafka` + Redis `redis.asyncio` Lua 限流与 Pub/Sub）。
+普通同步 FastAPI 接口难以承载耗时 **30 秒至 10 分钟** 的多步 Agent 任务（检索 → 工具调用 → 推理 → 汇总）：客户端断网会丢进度、多机部署下无法跨节点取消、Worker 发版或崩溃会导致在途任务蒸发、并发洪峰会直接拖垮 API 网关。
 
-## 本地快速启动（无需 Docker）
+**Tree-Engine** 将 **无状态接入网关（FastAPI）** 与 **异步执行器池（Worker Pool）** 彻底解耦，基于 **Kafka + Redis + PostgreSQL** 解决分布式 Agent 后端的五大核心工程难题：
+
+1. **高并发削峰与会话保序**：网关毫秒级幂等接单，按 `tenant_id:session_id` 一致性路由至 Kafka 多分区，同组 Worker 并发消费并手动提交 Offset（At-Least-Once）。
+2. **Fencing Token（`attempt_epoch`）防脑裂**：每次抢单原子递增 `attempt_epoch`，续租、追加事件、落盘 Checkpoint 与写终态全链路 SQL CAS 校验，僵尸 Worker 复活自动失权、零覆盖。
+3. **步骤级 Checkpoint 断点续跑**：ReAct 工具循环每完成一步自动保存消息与状态快照；Worker 宕机被租约扫表器接管后，新节点直接从 `step_index + 1` 续跑，不重复执行已完成工具调用。
+4. **零漏事件 SSE 断线续传（Gapless Resume）**：采用 **先订阅 Redis Pub/Sub 缓冲 → 再按 `Last-Event-ID` 查库补发 → 按 `seq` 精确去重无缝切实时流** 算法，彻底消除补拉窗口丢事件竞态。
+5. **跨节点实时中断 + 死信队列（DLQ）重放 + 内置可观测性**：Redis Pub/Sub 毫秒级广播 Cancel；超重试次数或 LoopGuard/Token 预算熔断任务自动入 DLQ 并支持一键重放；原生暴露 `X-Trace-Id` 与 `/metrics/prometheus`。
+
+---
+
+## 系统架构
+
+```mermaid
+flowchart LR
+    C["Client / Web Console / IM Bot"]
+    GW["Stateless FastAPI Gateway (x N)<br/>Idempotency-Key · Redis Lua Rate Limit<br/>Gapless SSE · X-Trace-Id"]
+    K["Kafka (KRaft)<br/>Topic: agent.runs (partition=tenant:session)<br/>Topic: agent.runs.dlq"]
+    W["Async Agent Worker Pool (x M)<br/>CAS Claim (attempt_epoch) · Lease Heartbeat<br/>ReAct Tools · Checkpoint · LoopGuard"]
+    PG[("PostgreSQL (Authoritative)<br/>runs · run_events · run_checkpoints<br/>idempotency_keys · dead_letter_runs")]
+    R[("Redis Control Plane<br/>Pub/Sub: events:{id} & cancel:{id}<br/>Lua Sliding-Window Rate Limiter")]
+
+    C -->|"POST /v1/runs · GET /events · POST /cancel"| GW
+    GW -->|"Produce (At-Least-Once)"| K
+    K -->|"Consumer Group + Manual Commit"| W
+    GW <--> PG
+    W <-->|"CAS + Fencing Token"| PG
+    W -->|"Live Events"| R
+    GW <-->|"SSE Fan-out / Cancel Broadcast"| R
+```
+
+完整数据表 Schema、状态机转换表与协议不变量见 [docs/architecture.md](docs/architecture.md)。
+
+---
+
+## 核心特性一览
+
+| 维度 | 实现机制 | 核心代码 |
+|---|---|---|
+| **入站幂等 & 限流** | `(tenant_id, Idempotency-Key)` + 请求体 SHA-256 指纹（同参复用 / 异参 `409`）；Redis Lua 原子滑动窗口限流（`429`） | `app/storage/repository.py`, `app/messaging/pubsub.py` |
+| **消息队列解耦** | `KafkaTaskBroker`（`aiokafka` 一致性分区 + 手动提交 Offset + DLQ Topic）与零依赖本地多分区 `InMemoryTaskBroker` | `app/messaging/broker.py` |
+| **防脑裂 & 故障恢复** | 原子 CAS 抢占递增 `attempt_epoch`；后台租约心跳续期；过期租约扫表回收 + Checkpoint 断点续跑 | `app/storage/repository.py`, `app/executor/worker.py` |
+| **零漏事件 SSE** | 先订阅实时通道缓冲 → 查库补拉 `seq > Last-Event-ID` → 按 `seq` 去重切换实时流 + 15s keepalive | `app/gateway/sse.py` |
+| **多步 ReAct 执行器** | 支持 DeepSeek / OpenAI 兼容 Tool-Calling、AST 安全计算器、每步 Checkpoint、LoopGuard 死循环熔断、Token 预算闸 | `app/executor/react_engine.py` |
+| **可观测性 & GUI** | `/metrics/prometheus`（Counter / Gauge / Latency Histogram）、`X-Trace-Id` 全链路透传、内置零构建 Web 控制台 | `app/observability/metrics.py`, `app/gateway/static/index.html` |
+
+---
+
+## 压测与混沌演练结果
+
+运行 `python scripts/benchmark.py`（本地 SQLite WAL + 内存多分区 Broker，3 Workers / 6 分区）：
+
+| 压测项 | 实测指标 |
+|---|---|
+| **高并发负载（120 runs · 并发 20）** | 完成率 **`100.0%` (120/120)**，网关提交延迟 P50 = **`32.2 ms`**（开启 WAL 前 79.2% / 70.9 ms） |
+| **混沌故障恢复（10 次模拟 Worker 宕机）** | 断点续跑 **`10/10`**（跳过已完成步骤）、僵尸写拦截 **`10/10`**（Fencing Token 零覆盖）、事件流连续性 **`10/10`**（零丢字/乱序）、接管恢复 **P50 = `64.5 ms` / P99 = `104.9 ms`** |
+
+---
+
+## 快速开始
+
+### 1. 本地零 Docker 启动（Windows / macOS / Linux）
+
+默认 `TREE_ENGINE_MODE=local`，自动启用 SQLite WAL + 内存多分区 Broker + 内存 ControlBus：
 
 ```bash
 python -m venv .venv
-.venv\Scripts\activate   # Linux/macOS: source .venv/bin/activate
+# Windows: .venv\Scripts\activate
+# Linux/macOS: source .venv/bin/activate
 pip install -e ".[dev]"
 
-# 跑全套自动化测试
-pytest -v
-
-# 启动单进程本地演示（Gateway + 内嵌 Worker）
+# 启动单进程本地控制台（Gateway + 内嵌 Worker）
 python -m app.cli all-in-one --port 8000
 ```
 
-## 生产分布式启动（Docker Compose: PG + Redis + Kafka KRaft + Gateway + 2 Workers）
+打开浏览器即可访问：
+- **可视化控制台 GUI**：`http://127.0.0.1:8000/`（支持一键测试幂等、模拟断网续传、实时 Cancel、DLQ 重放）
+- **Swagger 交互文档**：`http://127.0.0.1:8000/docs`
+- **Prometheus 指标**：`http://127.0.0.1:8000/metrics/prometheus`
+
+### 2. 生产分布式集群启动（Docker Compose）
+
+一键拉起 **PostgreSQL 16 + Redis 7 + Kafka 3.8 (KRaft) + Gateway + Worker × 2**：
 
 ```bash
 docker compose up --build
 ```
 
-## 核心接口示例
+配置真实大模型（DeepSeek / OpenAI 兼容）只需在 `.env` 填入：
+
+```env
+LLM_BASE_URL=https://api.deepseek.com/v1
+LLM_API_KEY=sk-...
+LLM_MODEL=deepseek-chat
+```
+
+### 3. 运行自动化测试与压测
 
 ```bash
-# 1. 幂等提交异步 Agent 任务
-curl -X POST http://127.0.0.1:8000/v1/runs \
-  -H "Content-Type: application/json" \
-  -H "Idempotency-Key: req-001" \
-  -d '{"tenant_id":"acme","session_id":"s1","prompt":"分析最新季度财报并生成总结"}'
+# 17 项核心分布式不变量 & ReAct 单测
+pytest -v
 
-# 2. SSE 实时流订阅（断线重连携带 Last-Event-ID 即可零丢失续传）
-curl -N -H "Last-Event-ID: 2" http://127.0.0.1:8000/v1/runs/<run_id>/events
+# 5 场景端到端实时演练
+python scripts/demo_walkthrough.py
 
-# 3. 跨节点实时取消
-curl -X POST http://127.0.0.1:8000/v1/runs/<run_id>/cancel
+# 高并发负载 + 混沌故障恢复压测
+python scripts/benchmark.py
+```
 
-# 4. 查看与重放死信队列
-curl http://127.0.0.1:8000/v1/dlq
-curl -X POST http://127.0.0.1:8000/v1/dlq/<run_id>/replay
+---
+
+## 核心 API 速查
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET /` | 内置零构建 Web 控制台（实时 SSE / 模拟断网续传 / Cancel / DLQ 重放） |
+| `POST /v1/runs` | 异步提交 Agent 任务（支持 `Idempotency-Key` 幂等与 `X-Trace-Id` 透传） |
+| `GET /v1/runs` | 查询最近任务列表 |
+| `GET /v1/runs/{run_id}` | 查询任务状态、当前 `attempt_epoch`、重试次数与结果 |
+| `GET /v1/runs/{run_id}/events` | SSE 实时事件流（支持 `Last-Event-ID` 请求头或 `?after_seq=` 断线续传） |
+| `GET /v1/runs/{run_id}/history` | 拉取持久化事件日志 |
+| `POST /v1/runs/{run_id}/cancel` | 跨节点实时取消任务 |
+| `GET /v1/dlq` | 查看死信队列任务列表 |
+| `POST /v1/dlq/{run_id}/replay` | 一键重放死信任务回主队列 |
+| `GET /healthz` / `GET /metrics` / `GET /metrics/prometheus` | 健康检查、JSON 指标与 Prometheus 标准指标 |
+
+---
+
+## 项目目录
+
+```text
+tree-engine/
+├── app/
+│   ├── domain/          # 领域模型、状态机合法转换表、异常体系
+│   ├── storage/         # SQLAlchemy Async 双模表结构与 CAS/Fencing Token 仓储
+│   ├── messaging/       # KafkaTaskBroker (aiokafka) & RedisControlBus (Pub/Sub + Lua)
+│   ├── executor/        # MockAgentExecutor、ReActAgentExecutor (Tool/Checkpoint/LoopGuard)、AsyncAgentWorker
+│   ├── gateway/         # FastAPI 路由、零漏事件 SSE 续传、内置 Web 控制台
+│   └── observability/   # Prometheus 0.0.4 指标注册表
+├── docs/architecture.md # 完整架构与 Schema 设计文档
+├── scripts/             # demo_walkthrough.py & benchmark.py
+├── tests/               # 17 项分布式不变量与 ReAct 单元测试
+├── Dockerfile
+└── docker-compose.yml   # PG + Redis + Kafka KRaft + Gateway + 2 Workers
 ```
