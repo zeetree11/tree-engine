@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tree-Engine Console — 分布式异步 Agent 执行平台</title>
+  <style>
+    :root {
+      --bg: #0b0f17;
+      --panel: #121826;
+      --panel-2: #182032;
+      --border: #253047;
+      --text: #e6edf7;
+      --muted: #8b9bb4;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --yellow: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 14px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .brand .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px var(--green); }
+    .kpis { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .kpi {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .kpi b { color: var(--text); margin-left: 4px; font-family: var(--mono); }
+    .docs-link {
+      color: var(--accent);
+      text-decoration: none;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      padding: 5px 10px;
+      border-radius: 8px;
+    }
+    .docs-link:hover { background: var(--panel-2); }
+    main {
+      display: grid;
+      grid-template-columns: 330px 1fr 340px;
+      gap: 14px;
+      padding: 14px;
+      height: calc(100vh - 61px);
+    }
+    @media (max-width: 1180px) {
+      main { grid-template-columns: 1fr; height: auto; }
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 0;
+    }
+    .card-hd {
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--border);
+      font-weight: 600;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(255,255,255,0.02);
+    }
+    .card-bd { padding: 14px; overflow-y: auto; flex: 1; }
+    label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; margin-top: 10px; }
+    label:first-child { margin-top: 0; }
+    input, textarea {
+      width: 100%;
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { resize: vertical; min-height: 68px; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .presets { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+    button {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--panel-2);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: #0284c7; border-color: #0284c7; color: #fff; width: 100%; padding: 9px; margin-top: 12px; font-size: 13px; }
+    button.primary:hover { background: #0369a1; }
+    button.warn { border-color: var(--yellow); color: var(--yellow); }
+    button.danger { border-color: var(--red); color: var(--red); }
+    button.success { border-color: var(--green); color: var(--green); }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    .notice {
+      margin-top: 10px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-family: var(--mono);
+      background: var(--bg);
+      border: 1px solid var(--border);
+      word-break: break-all;
+      display: none;
+    }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .meta-strip {
+      display: flex;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 12px;
+      color: var(--muted);
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      background: var(--bg);
+      font-family: var(--mono);
+    }
+    .badge {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      font-family: var(--mono);
+    }
+    .st-queued { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+    .st-running { background: rgba(56,189,248,0.18); color: var(--accent); }
+    .st-completed { background: rgba(34,197,94,0.18); color: var(--green); }
+    .st-cancelled { background: rgba(245,158,11,0.18); color: var(--yellow); }
+    .st-failed, .st-dead_letter { background: rgba(239,68,68,0.18); color: var(--red); }
+    .events { display: flex; flex-direction: column; gap: 6px; font-family: var(--mono); font-size: 12px; }
+    .ev {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-left: 3px solid var(--accent);
+      border-radius: 6px;
+      padding: 7px 10px;
+    }
+    .ev.ev-checkpoint { border-left-color: var(--purple); }
+    .ev.ev-done { border-left-color: var(--green); }
+    .ev.ev-warn { border-left-color: var(--yellow); }
+    .ev.ev-err { border-left-color: var(--red); }
+    .ev-top { display: flex; justify-content: space-between; color: var(--muted); margin-bottom: 3px; }
+    .ev-type { color: var(--text); font-weight: 600; }
+    .ev-resumed { color: var(--green); margin-left: 6px; font-weight: 700; }
+    .ev-body { color: #cbd5e1; white-space: pre-wrap; word-break: break-word; }
+    .list-item {
+      border: 1px solid var(--border);
+      background: var(--bg);
+      border-radius: 8px;
+      padding: 9px 10px;
+      margin-bottom: 8px;
+      cursor: pointer;
+    }
+    .list-item:hover, .list-item.active { border-color: var(--accent); }
+    .list-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+    .list-id { font-family: var(--mono); font-size: 12px; color: var(--accent); }
+    .list-sub { font-size: 12px; color: var(--muted); margin-top: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .section-title { font-size: 12px; color: var(--muted); margin: 12px 0 6px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.4px; }
+    .empty { color: var(--muted); font-size: 12px; text-align: center; padding: 20px 0; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="dot"></span>
+      <span>Tree-Engine 控制台</span>
+    </div>
+    <div class="kpis">
+      <div class="kpi">模式<b id="k-mode">-</b></div>
+      <div class="kpi">总任务<b id="k-total">0</b></div>
+      <div class="kpi">运行中<b id="k-running">0</b></div>
+      <div class="kpi">已完成<b id="k-completed">0</b></div>
+      <div class="kpi">已取消<b id="k-cancelled">0</b></div>
+      <div class="kpi">DLQ 待处理<b id="k-dlq">0</b></div>
+      <a class="docs-link" href="/metrics/prometheus" target="_blank">Prometheus 指标 ↗</a>
+      <a class="docs-link" href="/docs" target="_blank">Swagger API ↗</a>
+    </div>
+  </header>
+
+  <main>
+    <!-- 左侧：提交任务面板 -->
+    <section class="card">
+      <div class="card-hd">提交异步 Agent 任务</div>
+      <div class="card-bd">
+        <div class="presets">
+          <button type="button" onclick="applyPreset('normal')">正常 6 步长任务</button>
+          <button type="button" onclick="applyPreset('retry')">偶发故障自动重试</button>
+          <button type="button" onclick="applyPreset('dlq')">毒丸任务 → DLQ</button>
+        </div>
+
+        <div class="row2">
+          <div>
+            <label>Tenant ID</label>
+            <input id="f-tenant" value="acme" />
+          </div>
+          <div>
+            <label>Session ID (分区键)</label>
+            <input id="f-session" value="chat-01" />
+          </div>
+        </div>
+
+        <label>Idempotency-Key（留空不开启；复用同 key 测试幂等 / 409 冲突）</label>
+        <div style="display:flex;gap:6px;">
+          <input id="f-idem" placeholder="例如 req-001" />
+          <button type="button" onclick="genIdemKey()">随机</button>
+        </div>
+
+        <label>Prompt</label>
+        <textarea id="f-prompt">分析近期分布式系统日志并输出根因报告</textarea>
+
+        <div class="row2">
+          <div>
+            <label>模拟步数 (steps)</label>
+            <input id="f-steps" type="number" value="6" min="1" max="30" />
+          </div>
+          <div>
+            <label>每步耗时 (ms)</label>
+            <input id="f-delay" type="number" value="700" min="0" max="5000" />
+          </div>
+        </div>
+
+        <div class="row2">
+          <div>
+            <label>最大重试 (max_retries)</label>
+            <input id="f-retries" type="number" value="2" min="0" max="10" />
+          </div>
+          <div>
+            <label>故障注入 (fail_until_attempt)</label>
+            <input id="f-fail-until" type="number" value="0" min="0" max="10" />
+          </div>
+        </div>
+
+        <label style="display:flex;align-items:center;gap:6px;margin-top:10px;cursor:pointer;">
+          <input id="f-always-fail" type="checkbox" style="width:auto;" />
+          <span>always_fail（模拟不可恢复异常，触发 DLQ）</span>
+        </label>
+
+        <button class="primary" type="button" onclick="submitRun()">POST /v1/runs 提交任务</button>
+        <div id="submit-notice" class="notice"></div>
+      </div>
+    </section>
+
+    <!-- 中间：SSE 实时事件流 + 断线续传 + Cancel -->
+    <section class="card">
+      <div class="card-hd">
+        <span>实时 SSE 事件流（Event Sourcing）</span>
+        <div class="toolbar">
+          <button id="btn-disconnect" class="warn" type="button" onclick="disconnectSSE()" disabled>模拟断网</button>
+          <button id="btn-resume" class="success" type="button" onclick="resumeSSE()" disabled>凭 Last-Event-ID 续传</button>
+          <button id="btn-cancel" class="danger" type="button" onclick="cancelActiveRun()" disabled>实时中断 Cancel</button>
+        </div>
+      </div>
+      <div class="meta-strip">
+        <span>run_id: <b id="m-run">-</b></span>
+        <span>status: <span id="m-status" class="badge st-queued">-</span></span>
+        <span>epoch: <b id="m-epoch">0</b></span>
+        <span>Last-Event-ID: <b id="m-cursor">0</b></span>
+        <span>SSE: <b id="m-sse">idle</b></span>
+      </div>
+      <div class="card-bd">
+        <div id="event-list" class="events">
+          <div class="empty">提交或点击右侧任一任务，即可查看实时 SSE 事件流与断点续传。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 右侧：任务列表 + DLQ 死信队列 -->
+    <section class="card">
+      <div class="card-hd">
+        <span>任务与死信队列 (DLQ)</span>
+        <button type="button" onclick="refreshSidebar()">刷新</button>
+      </div>
+      <div class="card-bd">
+        <div class="section-title" style="margin-top:0;">最近任务 (GET /v1/runs)</div>
+        <div id="runs-list"><div class="empty">暂无任务</div></div>
+
+        <div class="section-title">死信队列 DLQ (GET /v1/dlq)</div>
+        <div id="dlq-list"><div class="empty">暂无死信</div></div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    let activeRunId = null;
+    let lastEventId = 0;
+    let sseAbort = null;
+
+    function genIdemKey() {
+      document.getElementById("f-idem").value = "idem-" + Math.random().toString(36).slice(2, 8);
+    }
+
+    function applyPreset(kind) {
+      document.getElementById("f-always-fail").checked = false;
+      document.getElementById("f-fail-until").value = 0;
+      if (kind === "normal") {
+        document.getElementById("f-prompt").value = "执行 6 步分布式研报分析（可随时点模拟断网/续传或实时中断）";
+        document.getElementById("f-steps").value = 6;
+        document.getElementById("f-delay").value = 800;
+        document.getElementById("f-retries").value = 2;
+      } else if (kind === "retry") {
+        document.getElementById("f-prompt").value = "模拟前 2 次上游抖动失败，第 3 次自动重试成功";
+        document.getElementById("f-steps").value = 3;
+        document.getElementById("f-delay").value = 400;
+        document.getElementById("f-retries").value = 3;
+        document.getElementById("f-fail-until").value = 2;
+      } else if (kind === "dlq") {
+        document.getElementById("f-prompt").value = "模拟持续失败的毒丸任务（耗尽重试后进入 DLQ）";
+        document.getElementById("f-steps").value = 2;
+        document.getElementById("f-delay").value = 250;
+        document.getElementById("f-retries").value = 1;
+        document.getElementById("f-always-fail").checked = true;
+      }
+    }
+
+    function showNotice(text, color = "var(--accent)") {
+      const el = document.getElementById("submit-notice");
+      el.style.display = "block";
+      el.style.borderColor = color;
+      el.textContent = text;
+    }
+
+    function setRunHeader(run) {
+      document.getElementById("m-run").textContent = run.id.slice(0, 12) + "...";
+      const badge = document.getElementById("m-status");
+      badge.textContent = run.status;
+      badge.className = "badge st-" + run.status;
+      document.getElementById("m-epoch").textContent = String(run.attempt_epoch);
+      const terminal = ["completed", "failed", "cancelled", "dead_letter"].includes(run.status);
+      document.getElementById("btn-cancel").disabled = terminal;
+    }
+
+    async function submitRun() {
+      const headers = { "Content-Type": "application/json" };
+      const idem = document.getElementById("f-idem").value.trim();
+      if (idem) headers["Idempotency-Key"] = idem;
+
+      const body = {
+        tenant_id: document.getElementById("f-tenant").value.trim() || "acme",
+        session_id: document.getElementById("f-session").value.trim() || "chat-01",
+        prompt: document.getElementById("f-prompt").value.trim() || "hello",
+        max_retries: Number(document.getElementById("f-retries").value || 2),
+        metadata: {
+          steps: Number(document.getElementById("f-steps").value || 5),
+          step_delay_ms: Number(document.getElementById("f-delay").value || 500),
+          fail_until_attempt: Number(document.getElementById("f-fail-until").value || 0),
+          always_fail: document.getElementById("f-always-fail").checked,
+        },
+      };
+
+      const resp = await fetch("/v1/runs", { method: "POST", headers, body: JSON.stringify(body) });
+      const data = await resp.json();
+      if (!resp.ok) {
+        showNotice(`HTTP ${resp.status}: ${data.detail || JSON.stringify(data)}`, "var(--red)");
+        return;
+      }
+      showNotice(
+        `HTTP ${resp.status} | run_id=${data.run.id.slice(0, 12)} | deduplicated=${data.deduplicated} | partition_key=${data.partition_key}`,
+        data.deduplicated ? "var(--yellow)" : "var(--green)"
+      );
+      await refreshSidebar();
+      selectRun(data.run.id, true);
+    }
+
+    function appendEventCard(ev, resumed) {
+      const list = document.getElementById("event-list");
+      if (list.querySelector(".empty")) list.innerHTML = "";
+      const div = document.createElement("div");
+      let cls = "ev";
+      if (ev.event_type === "checkpoint.saved") cls += " ev-checkpoint";
+      else if (ev.event_type === "run.completed") cls += " ev-done";
+      else if (ev.event_type === "run.cancelled" || ev.event_type === "run.retry_scheduled") cls += " ev-warn";
+      else if (ev.event_type === "run.dead_letter" || ev.event_type === "run.failed") cls += " ev-err";
+      div.className = cls;
+
+      const resumedTag = resumed ? `<span class="ev-resumed">[RESUMED]</span>` : "";
+      div.innerHTML = `
+        <div class="ev-top">
+          <span><span class="ev-type">#${ev.seq} ${ev.event_type}</span>${resumedTag}</span>
+          <span>epoch=${ev.attempt_epoch}</span>
+        </div>
+        <div class="ev-body">${escapeHtml(JSON.stringify(ev.payload))}</div>
+      `;
+      list.appendChild(div);
+      list.scrollTop = list.scrollHeight;
+    }
+
+    function escapeHtml(s) {
+      return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    }
+
+    function disconnectSSE() {
+      if (sseAbort) {
+        sseAbort.abort();
+        sseAbort = null;
+      }
+      document.getElementById("m-sse").textContent = "disconnected (已模拟断网)";
+      document.getElementById("btn-disconnect").disabled = true;
+      document.getElementById("btn-resume").disabled = !activeRunId;
+    }
+
+    async function connectSSE(runId, fromSeq, isResume) {
+      if (sseAbort) sseAbort.abort();
+      sseAbort = new AbortController();
+      document.getElementById("m-sse").textContent = isResume ? `resuming from #${fromSeq}` : "connected";
+      document.getElementById("btn-disconnect").disabled = false;
+      document.getElementById("btn-resume").disabled = true;
+
+      try {
+        const headers = {};
+        if (fromSeq > 0) headers["Last-Event-ID"] = String(fromSeq);
+        const resp = await fetch(`/v1/runs/${runId}/events`, { headers, signal: sseAbort.signal });
+        if (!resp.ok || !resp.body) {
+          document.getElementById("m-sse").textContent = `error ${resp.status}`;
+          return;
+        }
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = "";
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          let idx;
+          while ((idx = buffer.indexOf("\n\n")) !== -1) {
+            const raw = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            if (!raw.trim() || raw.startsWith(":")) continue;
+            let dataLine = "";
+            for (const line of raw.split("\n")) {
+              if (line.startsWith("data:")) dataLine = line.slice(5).trim();
+            }
+            if (dataLine) {
+              const ev = JSON.parse(dataLine);
+              lastEventId = Math.max(lastEventId, ev.seq);
+              document.getElementById("m-cursor").textContent = String(lastEventId);
+              appendEventCard(ev, isResume);
+            }
+          }
+        }
+        document.getElementById("m-sse").textContent = "closed (终态完成)";
+        document.getElementById("btn-disconnect").disabled = true;
+        document.getElementById("btn-resume").disabled = true;
+        await refreshActiveRun();
+        await refreshSidebar();
+      } catch (err) {
+        if (err.name !== "AbortError") {
+          document.getElementById("m-sse").textContent = "stream error";
+        }
+      }
+    }
+
+    async function selectRun(runId, clearList = true) {
+      activeRunId = runId;
+      if (clearList) {
+        lastEventId = 0;
+        document.getElementById("m-cursor").textContent = "0";
+        document.getElementById("event-list").innerHTML = "";
+      }
+      await refreshActiveRun();
+      await connectSSE(runId, lastEventId, false);
+    }
+
+    async function resumeSSE() {
+      if (!activeRunId) return;
+      await connectSSE(activeRunId, lastEventId, true);
+    }
+
+    async function cancelActiveRun() {
+      if (!activeRunId) return;
+      const resp = await fetch(`/v1/runs/${activeRunId}/cancel`, { method: "POST" });
+      const data = await resp.json();
+      showNotice(`Cancel -> ${JSON.stringify(data)}`, "var(--yellow)");
+      await refreshActiveRun();
+      await refreshSidebar();
+    }
+
+    async function replayDlq(runId, ev) {
+      ev.stopPropagation();
+      const resp = await fetch(`/v1/dlq/${runId}/replay`, { method: "POST" });
+      const data = await resp.json();
+      showNotice(`DLQ Replay -> ${JSON.stringify(data)}`, "var(--green)");
+      await refreshSidebar();
+      selectRun(runId, true);
+    }
+
+    async function refreshActiveRun() {
+      if (!activeRunId) return;
+      const resp = await fetch(`/v1/runs/${activeRunId}`);
+      if (resp.ok) setRunHeader(await resp.json());
+    }
+
+    async function refreshSidebar() {
+      const [mResp, rResp, dResp] = await Promise.all([
+        fetch("/metrics"),
+        fetch("/v1/runs?limit=20"),
+        fetch("/v1/dlq?status=open"),
+      ]);
+      if (mResp.ok) {
+        const m = await mResp.json();
+        document.getElementById("k-mode").textContent = m.mode;
+        document.getElementById("k-total").textContent = m.runs_by_status.total_runs ?? 0;
+        document.getElementById("k-running").textContent = m.runs_by_status.running ?? 0;
+        document.getElementById("k-completed").textContent = m.runs_by_status.completed ?? 0;
+        document.getElementById("k-cancelled").textContent = m.runs_by_status.cancelled ?? 0;
+        document.getElementById("k-dlq").textContent = m.dlq_open_count ?? 0;
+      }
+      if (rResp.ok) {
+        const runs = await rResp.json();
+        const box = document.getElementById("runs-list");
+        if (runs.length === 0) {
+          box.innerHTML = `<div class="empty">暂无任务</div>`;
+        } else {
+          box.innerHTML = runs.map((r) => `
+            <div class="list-item ${r.id === activeRunId ? "active" : ""}" onclick="selectRun('${r.id}', true)">
+              <div class="list-top">
+                <span class="list-id">${r.id.slice(0, 10)}</span>
+                <span class="badge st-${r.status}">${r.status}</span>
+              </div>
+              <div class="list-sub">${escapeHtml(r.prompt)}</div>
+              <div class="list-sub">epoch=${r.attempt_epoch} · retry=${r.retry_count}/${r.max_retries} · ${escapeHtml(r.tenant_id)}:${escapeHtml(r.session_id)}</div>
+            </div>
+          `).join("");
+        }
+      }
+      if (dResp.ok) {
+        const dlqs = await dResp.json();
+        const box = document.getElementById("dlq-list");
+        if (dlqs.length === 0) {
+          box.innerHTML = `<div class="empty">暂无待处理死信</div>`;
+        } else {
+          box.innerHTML = dlqs.map((d) => `
+            <div class="list-item" onclick="selectRun('${d.run_id}', true)">
+              <div class="list-top">
+                <span class="list-id">${d.run_id.slice(0, 10)}</span>
+                <button class="success" onclick="replayDlq('${d.run_id}', event)">一键重放</button>
+              </div>
+              <div class="list-sub">${escapeHtml(d.reason)} · ${escapeHtml(d.last_error)}</div>
+            </div>
+          `).join("");
+        }
+      }
+    }
+
+    refreshSidebar();
+    setInterval(() => { refreshSidebar(); refreshActiveRun(); }, 2000);
+  </script>
+</body>
+</html>
