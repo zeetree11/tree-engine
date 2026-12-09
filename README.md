@@ -1,5 +1,7 @@
 # Tree-Engine
 
+[![CI](https://github.com/zeetree11/tree-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/zeetree11/tree-engine/actions/workflows/ci.yml)
+
 面向多租户、长耗时、多步骤 Agent 任务的 **Python 分布式异步执行引擎**（FastAPI + Kafka + Redis + PostgreSQL）。
 
 详细架构图、数据表设计与分布式不变量说明见 [docs/architecture.md](docs/architecture.md)。
