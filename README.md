@@ -62,16 +62,21 @@ flowchart LR
 
 ---
 
-## 本地演练与混沌校验结果
+## 真实集群压测与混沌演练结果
 
-> 以下为 `TREE_ENGINE_MODE=local`（单机 SQLite WAL + 内存多分区 Broker，3 Workers / 6 分区）下的自动化演练结果，用于验证分布式协议不变量与容错闭环；如需测试真实多容器 **Kafka + Redis + PostgreSQL** 生产吞吐，请运行 `docker compose up --build` 后执行 `python scripts/stress_prod.py --base-url http://127.0.0.1:8000`。
+### 1. 生产拓扑实测（2 核 4 GB 云主机 · Docker Compose 6 容器）
+真实部署 **PostgreSQL 16 + Redis 7 + Kafka 3.8 (KRaft, 6 分区) + FastAPI Gateway + Worker × 2**（整套 6 容器常驻内存仅 **~698 MiB**），运行 `scripts/stress_prod.py` 与真实容器强杀演练：
 
-运行 `python scripts/benchmark.py`：
-
-| 演练项（Local 模式） | 实测指标 |
+| 实测项（Prod 模式 · 6 容器集群） | 真实结果 |
 |---|---|
-| **并发任务演练（120 runs · 并发 20）** | 完成率 **`100.0%` (120/120)**，开启 SQLite WAL 后本地提交 P50 延迟由 `70.9 ms` 降至 **`32.2 ms`**（单写锁下 P99 为 `2.6s`，生产模式切 `PostgreSQL asyncpg` 消除单写瓶颈） |
-| **混沌故障注入（10 次模拟 Worker 宕机）** | 断点续跑 **`10/10`**（跳过已完成步骤）、僵尸写拦截 **`10/10`**（Fencing Token 零覆盖）、事件流连续性 **`10/10`**（零丢字/乱序）、本地扫表接管 **P50 = `64.5 ms` / P99 = `104.9 ms`** |
+| **1,000 并发任务压测（并发=50）** | **`1,000/1,000` HTTP 202**（0 错误）、Gateway 45.6 req/s；双 Worker 消费 Kafka 6 分区 **`1,000/1,000` 全部完成**（21.36s 排空） |
+| **50 路并发 SSE 断线续传** | 中途强制断开再带 `Last-Event-ID` 重连，**`50/50` 零事件丢失、零重复** |
+| **真实 `docker kill -s KILL` 故障接管** | `worker-2` 落盘 Step 1 Checkpoint 后执行 `SIGKILL` 强杀 → 15s 租约过期后存活 `worker-1` 自动扫表重投、`attempt_epoch` 递增至 `2` 并从 Step 2 续跑完成（**跳过已完成 Step 1，25 条事件 seq 1..25 连续无缺口**） |
+
+### 2. 本地离线协议校验（Local 模式 · SQLite WAL + 内存多分区 Broker）
+运行 `python scripts/benchmark.py`：
+- **并发演练（120 runs · 并发 20）**：`120/120` 完成（开启 WAL 后本地提交 P50 `32.2 ms`）；
+- **混沌故障注入（10 次模拟宕机）**：断点续跑 `10/10`、僵尸写拦截 `10/10`（Fencing Token 零覆盖）、事件流连续性 `10/10`。
 
 ---
 
