@@ -60,8 +60,11 @@
 | `agent.runs` | 12 | `{tenant_id}:{session_id}` | `tree-engine-workers` | 同一会话的任务路由至同一分区保证入队顺序；同组多 Worker 分担不同分区并行消费 |
 | `agent.runs.dlq` | 3 | `{run_id}` | 人工/后台重放服务 | 超过 `max_retries` 或不可恢复错误进入死信队列，支持按 `run_id` 一键重放 |
 
-- **手动提交 Offset（At-Least-Once）**：Worker 仅在任务成功完成、被合法取消、或安全转入重试/DLQ 后才提交 Kafka Offset，避免“消费了但进程崩了导致任务永久丢失”。
-- **幂等消费**：因 At-Least-Once 可能带来重复投递，Worker 必须先在数据库执行 **CAS 抢占**，已终态或正被有效租约持有的任务直接跳过。
+- **Claim-Before-Commit + `pause/resume` 背压（专治长耗时 Agent 任务触发 Rebalance）**：
+  - 长耗时 Agent 任务可能运行 30s~10min，若在 Kafka 消费循环里同步阻塞到执行完成才 Commit Offset，极易超过 `max.poll.interval.ms` 触发消费组 Rebalance 风暴，且会造成同分区跨租户队头阻塞（Head-of-Line Blocking）；
+  - 因此 Worker 消费循环仅同步完成快速 DB CAS 抢单（`claim_run` 写入 `running` 与 `lease_expires_at`），**抢单落盘即 Commit Offset**，随后把长执行交给有界异步池并发运行——执行期可靠性由 PostgreSQL Lease + Checkpoint + Reaper 接管；
+  - 并发池满载时（`len(inflight) >= worker_concurrency`）调用 `consumer.pause()` 停止拉取并保持心跳，有空闲槽位即 `consumer.resume()`；
+  - 同一分区内不同 `tenant:session` 并发执行消除队头阻塞，同一 `tenant:session` 通过引用计数会话锁严格 FIFO 串行。
 
 ### 2.3 Fencing Token（单调递增 `attempt_epoch`）防脑裂
 - **经典脑裂场景**：Worker A 正在跑任务，因 GC/网络抖动停止续租；扫表器回收任务并交给 Worker B（新任持有者）；此时 Worker A 恢复网络并尝试写事件或标记 `completed`，若不校验就会覆盖 Worker B 的结果。

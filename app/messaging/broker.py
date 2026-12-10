@@ -27,10 +27,11 @@ class BrokerMessage:
 
 
 MessageHandler = Callable[[BrokerMessage], Awaitable[None]]
+CanAcceptFn = Callable[[], bool]
 
 
 class TaskBroker(ABC):
-    """Abstract Topic/Partition/Consumer-Group broker interface."""
+    """Abstract Topic/Partition/Consumer-Group broker interface with backpressure support."""
 
     @abstractmethod
     async def start(self) -> None: ...
@@ -52,8 +53,15 @@ class TaskBroker(ABC):
         consumer_id: str,
         handler: MessageHandler,
         stop_event: asyncio.Event,
+        *,
+        can_accept: CanAcceptFn | None = None,
     ) -> None:
-        """Consume messages in a consumer group with manual offset commit after handler succeeds."""
+        """Consume messages in a consumer group with manual offset commit and pause/resume backpressure.
+
+        When `can_accept` returns False (worker concurrency pool saturated), the broker pauses
+        fetching new records while keeping consumer group heartbeats alive to prevent
+        `max.poll.interval.ms` rebalance storms.
+        """
 
 
 class InMemoryTaskBroker(TaskBroker):
@@ -107,6 +115,9 @@ class InMemoryTaskBroker(TaskBroker):
     def committed_offset(self, partition: int) -> int:
         return self._committed_offsets[partition]
 
+    def pending_count(self) -> int:
+        return sum(q.qsize() for q in self._partitions)
+
     async def _pop_next_message(self, preferred_start: int) -> BrokerMessage | None:
         async with self._lock:
             for i in range(self.num_partitions):
@@ -121,9 +132,19 @@ class InMemoryTaskBroker(TaskBroker):
         consumer_id: str,
         handler: MessageHandler,
         stop_event: asyncio.Event,
+        *,
+        can_accept: CanAcceptFn | None = None,
     ) -> None:
         cursor = partition_for_key(consumer_id, self.num_partitions)
         while not stop_event.is_set():
+            if can_accept is not None and not can_accept():
+                # Backpressure: pause pulling until a concurrency slot frees up
+                try:
+                    await asyncio.wait_for(stop_event.wait(), timeout=0.01)
+                except TimeoutError:
+                    pass
+                continue
+
             msg = await self._pop_next_message(cursor)
             if msg is None:
                 notify_task = asyncio.create_task(self._notify.wait())
@@ -137,12 +158,21 @@ class InMemoryTaskBroker(TaskBroker):
 
             cursor = (msg.partition + 1) % self.num_partitions
             await handler(msg)
-            # Manual offset commit only after handler completes
+            # Manual offset commit immediately after handler completes (Claim-Before-Commit)
             self._committed_offsets[msg.partition] = max(self._committed_offsets[msg.partition], msg.offset + 1)
 
 
 class KafkaTaskBroker(TaskBroker):
-    """Production Kafka broker powered by `aiokafka` with manual offset commits and keyed partitioning."""
+    """Production Kafka broker powered by `aiokafka` with Claim-Before-Commit & pause/resume backpressure.
+
+    Design for long-running Agent tasks (30s..10m):
+      - `handler(msg)` performs a fast DB CAS claim (`claim_run`) and dispatches long execution to
+        the worker's bounded asyncio pool, returning in milliseconds so `getmany()` keeps polling
+        well within `max_poll_interval_ms` (no rebalance storms).
+      - When the worker's concurrency pool is full (`can_accept() == False`), all assigned
+        partitions are paused via `consumer.pause(...)` while lightweight polls keep the group
+        heartbeat alive; partitions resume as soon as capacity frees up.
+    """
 
     def __init__(
         self,
@@ -197,6 +227,8 @@ class KafkaTaskBroker(TaskBroker):
         consumer_id: str,
         handler: MessageHandler,
         stop_event: asyncio.Event,
+        *,
+        can_accept: CanAcceptFn | None = None,
     ) -> None:
         from aiokafka import AIOKafkaConsumer, TopicPartition
 
@@ -207,12 +239,27 @@ class KafkaTaskBroker(TaskBroker):
             client_id=consumer_id,
             enable_auto_commit=False,
             auto_offset_reset="earliest",
+            max_poll_records=4,
             value_deserializer=lambda b: json.loads(b.decode("utf-8")),
         )
         await consumer.start()
+        paused = False
         try:
             while not stop_event.is_set():
-                batches = await consumer.getmany(timeout_ms=500, max_records=16)
+                assigned = consumer.assignment()
+                if can_accept is not None and not can_accept():
+                    if assigned and not paused:
+                        consumer.pause(*assigned)
+                        paused = True
+                    # Poll while paused to keep Kafka consumer group heartbeats alive without fetching records
+                    await consumer.getmany(timeout_ms=200, max_records=0)
+                    continue
+
+                if paused and assigned:
+                    consumer.resume(*assigned)
+                    paused = False
+
+                batches = await consumer.getmany(timeout_ms=500, max_records=4)
                 for _tp, records in batches.items():
                     for record in records:
                         if stop_event.is_set():

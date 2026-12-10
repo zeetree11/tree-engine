@@ -3,9 +3,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
-from app.domain.models import EventType, StaleEpochError, TaskEnvelope
+from app.domain.models import EventType, RunRecord, StaleEpochError, TaskEnvelope
 from app.executor.engine import AgentExecutor, ExecutionContext, NonRetryableExecutionError
 from app.messaging.broker import BrokerMessage, TaskBroker
 from app.messaging.pubsub import ControlBus
@@ -16,16 +18,46 @@ from app.storage.tables import utcnow
 logger = logging.getLogger("tree_engine.worker")
 
 
+class _SessionLockPool:
+    """Reference-counted per-session asyncio locks to serialize same-session runs without leaking memory."""
+
+    def __init__(self) -> None:
+        self._locks: dict[str, asyncio.Lock] = {}
+        self._refs: dict[str, int] = {}
+
+    @asynccontextmanager
+    async def acquire(self, session_key: str) -> AsyncIterator[None]:
+        lock = self._locks.get(session_key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[session_key] = lock
+            self._refs[session_key] = 0
+        self._refs[session_key] += 1
+        try:
+            async with lock:
+                yield
+        finally:
+            self._refs[session_key] -= 1
+            if self._refs[session_key] <= 0:
+                self._refs.pop(session_key, None)
+                self._locks.pop(session_key, None)
+
+
 class AsyncAgentWorker:
     """Distributed async Worker pool consuming from Kafka/Memory Broker with full fault tolerance.
 
-    Guarantees:
-      - Atomic CAS claim with monotonically increasing Fencing Token (`attempt_epoch`)
-      - Background lease heartbeat renewal (auto-aborts execution if leadership is lost)
-      - Cross-node real-time Cancel via Redis/Memory ControlBus
-      - Step-level Checkpoint persistence and resume after crash/retry
-      - Exponential backoff retries + Dead-Letter Queue (DLQ) on exhaustion
-      - Periodic lease reaper reclaiming runs from dead workers
+    Long-running Agent + Kafka architecture (Claim-Before-Commit):
+      - `dispatch_envelope()` synchronously performs a fast DB CAS claim (`claim_run` -> bumps
+        `attempt_epoch` and sets `lease_expires_at`), then dispatches execution to a bounded
+        background asyncio pool and returns immediately so Kafka commits the offset well within
+        `max.poll.interval.ms` (eliminating Rebalance storms).
+      - Different sessions sharing the same Kafka partition execute concurrently in the pool
+        (eliminating cross-tenant Head-of-Line Blocking), while runs for the same `tenant:session`
+        serialize through `_SessionLockPool` (preserving per-session FIFO ordering).
+      - When `len(_inflight_tasks) >= concurrency`, the broker pauses partition fetches via
+        `can_accept()` backpressure until capacity frees up.
+      - Durability during long execution is owned by PostgreSQL Lease + Checkpoint + Reaper,
+        guarded against zombie writers by the monotonic Fencing Token (`attempt_epoch`).
     """
 
     def __init__(
@@ -49,29 +81,52 @@ class AsyncAgentWorker:
         self.bus = bus
         self.executor = executor
         self.metrics = metrics or MetricsRegistry()
+        self.concurrency = max(1, concurrency)
         self.lease_ttl_seconds = lease_ttl_seconds
         self.heartbeat_interval_seconds = heartbeat_interval_seconds
         self.reaper_interval_seconds = reaper_interval_seconds
         self.retry_base_delay_seconds = retry_base_delay_seconds
-        self._sem = asyncio.Semaphore(max(1, concurrency))
         self._stop_event = asyncio.Event()
-        self._active_tasks: set[asyncio.Task[Any]] = set()
+        self._inflight_tasks: set[asyncio.Task[Any]] = set()
         self._retry_tasks: set[asyncio.Task[Any]] = set()
+        self._session_locks = _SessionLockPool()
+
+    def can_accept(self) -> bool:
+        """Backpressure signal for the Broker (`consumer.pause` when False, `resume` when True)."""
+        return len(self._inflight_tasks) < self.concurrency
 
     async def process_envelope(self, envelope: TaskEnvelope) -> None:
-        """Process a single run envelope end-to-end (callable directly in tests or via Broker consumer)."""
+        """Claim and execute a single run envelope to completion (useful for direct unit testing)."""
         claimed = await self.repo.claim_run(envelope.run_id, self.worker_id, self.lease_ttl_seconds)
         if claimed is None:
-            # Already completed, cancelled, or actively held by another healthy worker
+            return
+        run, start_event = claimed
+        await self.bus.publish_event(start_event)
+        await self._execute_claimed(envelope, run)
+
+    async def _dispatch_message(self, msg: BrokerMessage) -> None:
+        """Claim-Before-Commit handler called by the Kafka/Memory consumer loop.
+
+        Performs fast DB CAS claim first so durability is handed off to PostgreSQL Lease+Reaper,
+        then spawns long execution in the background pool and returns immediately so Kafka can
+        commit the offset without blocking the poll loop.
+        """
+        envelope = msg.envelope
+        claimed = await self.repo.claim_run(envelope.run_id, self.worker_id, self.lease_ttl_seconds)
+        if claimed is None:
             return
 
         run, start_event = claimed
+        await self.bus.publish_event(start_event)
+
+        task = asyncio.create_task(self._execute_claimed(envelope, run))
+        self._inflight_tasks.add(task)
+        task.add_done_callback(self._inflight_tasks.discard)
+
+    async def _execute_claimed(self, envelope: TaskEnvelope, run: RunRecord) -> None:
         epoch = run.attempt_epoch
         started_at = time.perf_counter()
         self.metrics.inc_gauge("tree_engine_active_worker_runs", 1.0, worker=self.worker_id)
-        await self.bus.publish_event(start_event)
-
-        checkpoint = await self.repo.get_latest_checkpoint(run.id)
         lost_lease = asyncio.Event()
 
         async def _emit(event_type: str, payload: dict[str, Any]) -> None:
@@ -88,16 +143,22 @@ class AsyncAgentWorker:
             )
             await self.bus.publish_event(evt)
 
-        ctx = ExecutionContext(
-            run=run,
-            epoch=epoch,
-            checkpoint=checkpoint,
-            emit=_emit,
-            save_checkpoint=_save_checkpoint,
-        )
+        async def _run_serialized() -> dict[str, Any]:
+            # Serialize runs within the same tenant:session while allowing other sessions
+            # in the same Kafka partition to run concurrently (anti-HOL).
+            async with self._session_locks.acquire(envelope.partition_key):
+                checkpoint = await self.repo.get_latest_checkpoint(run.id)
+                ctx = ExecutionContext(
+                    run=run,
+                    epoch=epoch,
+                    checkpoint=checkpoint,
+                    emit=_emit,
+                    save_checkpoint=_save_checkpoint,
+                )
+                return await self.executor.execute(ctx)
 
         async with self.bus.subscribe_cancel(run.id) as cancel_event:
-            exec_task = asyncio.create_task(self.executor.execute(ctx))
+            exec_task = asyncio.create_task(_run_serialized())
 
             async def _heartbeat_loop() -> None:
                 while not exec_task.done():
@@ -109,7 +170,6 @@ class AsyncAgentWorker:
                         lost_lease.set()
                         exec_task.cancel()
                         return
-                    # Also poll DB cancel_requested flag in case a Pub/Sub signal raced before subscribe
                     fresh = await self.repo.get_run(run.id)
                     if fresh is not None and fresh.cancel_requested:
                         cancel_event.set()
@@ -125,7 +185,6 @@ class AsyncAgentWorker:
             cancel_task = asyncio.create_task(_cancel_watcher())
 
             try:
-                # Re-check cancel_requested right after subscribing to eliminate subscribe race
                 latest = await self.repo.get_run(run.id)
                 if latest is not None and latest.cancel_requested:
                     cancel_event.set()
@@ -149,8 +208,8 @@ class AsyncAgentWorker:
                             status="cancelled",
                         )
                     return
-                # Graceful worker shutdown: do not mark failed; let lease expire or re-queue
-                raise
+                # Graceful worker shutdown: leave DB lease to expire for another worker to reclaim
+                return
             except StaleEpochError:
                 self.metrics.inc("tree_engine_fencing_rejections_total")
                 logger.warning("Worker %s fenced out of run %s (stale epoch=%d)", self.worker_id, run.id, epoch)
@@ -220,10 +279,6 @@ class AsyncAgentWorker:
         self._retry_tasks.add(task)
         task.add_done_callback(self._retry_tasks.discard)
 
-    async def _handle_broker_message(self, msg: BrokerMessage) -> None:
-        async with self._sem:
-            await self.process_envelope(msg.envelope)
-
     async def reap_once(self) -> int:
         """Scan for expired leases and re-publish reclaimed runs onto the broker."""
         requeued = await self.repo.reap_expired_leases()
@@ -252,11 +307,16 @@ class AsyncAgentWorker:
                 logger.exception("Lease reaper sweep failed")
 
     async def run_forever(self) -> None:
-        """Start consumer + lease reaper loops until `stop()` is called."""
+        """Start consumer + lease reaper loops until `stop()` is called, draining in-flight tasks on exit."""
         self._stop_event.clear()
         reaper_task = asyncio.create_task(self._reaper_loop())
         try:
-            await self.broker.consume_runs(self.worker_id, self._handle_broker_message, self._stop_event)
+            await self.broker.consume_runs(
+                self.worker_id,
+                self._dispatch_message,
+                self._stop_event,
+                can_accept=self.can_accept,
+            )
         finally:
             self._stop_event.set()
             reaper_task.cancel()
@@ -264,6 +324,12 @@ class AsyncAgentWorker:
                 await reaper_task
             except asyncio.CancelledError:
                 pass
+            for task in list(self._inflight_tasks):
+                task.cancel()
+            if self._inflight_tasks:
+                await asyncio.gather(*list(self._inflight_tasks), return_exceptions=True)
+            for task in list(self._retry_tasks):
+                task.cancel()
             if self._retry_tasks:
                 await asyncio.gather(*list(self._retry_tasks), return_exceptions=True)
 
