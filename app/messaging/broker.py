@@ -192,14 +192,28 @@ class KafkaTaskBroker(TaskBroker):
     async def start(self) -> None:
         from aiokafka import AIOKafkaProducer
 
-        self._producer = AIOKafkaProducer(
-            bootstrap_servers=self.bootstrap_servers,
-            acks="all",
-            enable_idempotence=True,
-            value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
-            key_serializer=lambda k: k.encode("utf-8") if isinstance(k, str) else k,
-        )
-        await self._producer.start()
+        last_err: Exception | None = None
+        for attempt in range(1, 21):
+            producer = AIOKafkaProducer(
+                bootstrap_servers=self.bootstrap_servers,
+                acks="all",
+                enable_idempotence=True,
+                value_serializer=lambda v: json.dumps(v, ensure_ascii=False).encode("utf-8"),
+                key_serializer=lambda k: k.encode("utf-8") if isinstance(k, str) else k,
+            )
+            try:
+                await producer.start()
+                self._producer = producer
+                return
+            except Exception as exc:
+                last_err = exc
+                try:
+                    await producer.stop()
+                except Exception:
+                    pass
+                if attempt < 20:
+                    await asyncio.sleep(1.5)
+        raise RuntimeError(f"KafkaTaskBroker producer failed to connect after retries: {last_err}") from last_err
 
     async def close(self) -> None:
         if self._producer is not None:
@@ -232,17 +246,35 @@ class KafkaTaskBroker(TaskBroker):
     ) -> None:
         from aiokafka import AIOKafkaConsumer, TopicPartition
 
-        consumer = AIOKafkaConsumer(
-            self.runs_topic,
-            bootstrap_servers=self.bootstrap_servers,
-            group_id=self.consumer_group,
-            client_id=consumer_id,
-            enable_auto_commit=False,
-            auto_offset_reset="earliest",
-            max_poll_records=4,
-            value_deserializer=lambda b: json.loads(b.decode("utf-8")),
-        )
-        await consumer.start()
+        consumer = None
+        last_err: Exception | None = None
+        for attempt in range(1, 21):
+            if stop_event.is_set():
+                return
+            candidate = AIOKafkaConsumer(
+                self.runs_topic,
+                bootstrap_servers=self.bootstrap_servers,
+                group_id=self.consumer_group,
+                client_id=consumer_id,
+                enable_auto_commit=False,
+                auto_offset_reset="earliest",
+                max_poll_records=4,
+                value_deserializer=lambda b: json.loads(b.decode("utf-8")),
+            )
+            try:
+                await candidate.start()
+                consumer = candidate
+                break
+            except Exception as exc:
+                last_err = exc
+                try:
+                    await candidate.stop()
+                except Exception:
+                    pass
+                if attempt < 20:
+                    await asyncio.sleep(1.5)
+        if consumer is None:
+            raise RuntimeError(f"KafkaTaskBroker consumer failed to connect after retries: {last_err}") from last_err
         paused = False
         try:
             while not stop_event.is_set():
