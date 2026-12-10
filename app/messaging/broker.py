@@ -283,8 +283,9 @@ class KafkaTaskBroker(TaskBroker):
                     if assigned and not paused:
                         consumer.pause(*assigned)
                         paused = True
-                    # Poll while paused to keep Kafka consumer group heartbeats alive without fetching records
-                    await consumer.getmany(timeout_ms=200, max_records=0)
+                    # Poll while paused to keep Kafka consumer group heartbeats alive;
+                    # aiokafka requires max_records >= 1 even when all partitions are paused.
+                    await consumer.getmany(timeout_ms=200, max_records=1)
                     continue
 
                 if paused and assigned:

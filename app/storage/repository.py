@@ -124,9 +124,8 @@ class AsyncRunRepository:
 
     def __init__(self, database_url: str) -> None:
         self.database_url = database_url
-        connect_args = {"timeout": 15} if database_url.startswith("sqlite") else {}
-        self.engine: AsyncEngine = create_async_engine(database_url, future=True, connect_args=connect_args)
         if database_url.startswith("sqlite"):
+            self.engine: AsyncEngine = create_async_engine(database_url, future=True, connect_args={"timeout": 15})
 
             @event.listens_for(self.engine.sync_engine, "connect")
             def _configure_sqlite(dbapi_conn: Any, _connection_record: Any) -> None:
@@ -135,11 +134,22 @@ class AsyncRunRepository:
                 cursor.execute("PRAGMA synchronous=NORMAL;")
                 cursor.execute("PRAGMA busy_timeout=5000;")
                 cursor.close()
+        else:
+            self.engine = create_async_engine(
+                database_url,
+                future=True,
+                pool_size=20,
+                max_overflow=30,
+                pool_pre_ping=True,
+            )
 
         self.session_factory = async_sessionmaker(self.engine, expire_on_commit=False)
 
     async def init_schema(self) -> None:
         async with self.engine.begin() as conn:
+            if not self.database_url.startswith("sqlite"):
+                # Serialize concurrent cold-start DDL across Gateway + Worker containers
+                await conn.execute(text("SELECT pg_advisory_xact_lock(7373001)"))
             await conn.run_sync(Base.metadata.create_all)
 
             def _migrate_runs_lineage(sync_conn: Any) -> None:

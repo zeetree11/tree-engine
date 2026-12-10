@@ -88,8 +88,13 @@ async def run_stress(base_url: str, total_runs: int, concurrency: int, sse_clien
     status_counts: dict[int, int] = {}
     sem = asyncio.Semaphore(concurrency)
 
-    limits = httpx.Limits(max_connections=max(100, concurrency * 2), max_keepalive_connections=concurrency)
-    async with httpx.AsyncClient(timeout=30.0, limits=limits) as client:
+    limits = httpx.Limits(
+        max_connections=max(100, concurrency * 2),
+        max_keepalive_connections=concurrency,
+        keepalive_expiry=2.0,
+    )
+    transport = httpx.AsyncHTTPTransport(retries=2, limits=limits)
+    async with httpx.AsyncClient(timeout=30.0, transport=transport) as client:
         # 1) Burst submission test
         t0 = time.perf_counter()
 
